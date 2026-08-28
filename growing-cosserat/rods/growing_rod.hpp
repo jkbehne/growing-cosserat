@@ -19,14 +19,43 @@
  *   organ.update(time, dt, youngs_modulus);   rest state advances
  *   solver.full_solve(...)                    rod relaxes to equilibrium
  *   organ.remesh(max_rest_length, ...);       restore resolution
+ *
+ * where the solver and the organ refer to the same body; see the note on
+ * ownership below.
  * @endverbatim
  *
  * @c GrowingRod::update writes only the rest configuration: rest lengths,
  * intrinsic curvatures, radii and the stiffnesses derived from them. Positions,
  * frames and both velocity fields carry across untouched, so the relaxation
  * step sees the shape it left behind, now out of equilibrium against a longer,
- * differently curved rest state. Relaxation itself is the caller's job, driven
- * against @c GrowingRod::mutable_rod.
+ * differently curved rest state. Relaxation itself is the caller's job.
+ *
+ * @section growing_rod_ownership Sharing the body with the simulation
+ *
+ * The rod is held as a @c cosserat::physics::BodyVariantPtr, which is how the
+ * simulation takes ownership of its bodies. The caller creates that handle and
+ * gives it to both:
+ *
+ * @verbatim
+ *   auto body = std::make_shared<BodyVariant>(straight_cosserat_rod(...));
+ *   simulation.add_body(body);
+ *   GrowingRod organ(body, ...);
+ * @endverbatim
+ *
+ * The two then stay in step with no further plumbing, because growth rebuilds
+ * the rod inside the variant rather than swapping the handle, so the simulation
+ * always relaxes the current rest state.
+ *
+ * Because the caller already holds the handle, @c GrowingRod hands nothing
+ * mutable back: it exposes the rod for reading through
+ * @c GrowingRod::rod and keeps the handle to itself. Anything that needs to
+ * write to the rod, add force rules, apply constraints or step the dynamics,
+ * goes through the caller's own copy of the pointer. Growth and relaxation are
+ * then the only two things that write to the rod, and each has one way in.
+ *
+ * Only the @c CosseratRod alternative is ever engaged, established once in the
+ * constructor, so the variant is unwrapped with a plain @c std::get and no
+ * visitation appears anywhere in this header.
  *
  * Feedback runs the other way through the differential growth vector: the
  * @c DeltaManager is handed the relaxed rod, so gravity is sensed in the
@@ -59,11 +88,13 @@
 #include <functional>
 #include <optional>
 #include <utility>
+#include <variant>
 
 #include <Eigen/Core>
 
 #include <cosserat/math/linalg.hpp>
 #include <cosserat/math/types.hpp>
+#include <cosserat/physics/bodies.hpp>
 #include <cosserat/physics/rods.hpp>
 #include <cosserat/utils/assertions.hpp>
 
@@ -84,6 +115,8 @@ namespace growing_cosserat::rods {
 
 using cosserat::Vector3DStack;
 using cosserat::Matrix3DStack;
+using cosserat::physics::BodyVariant;
+using cosserat::physics::BodyVariantPtr;
 using cosserat::physics::CosseratRod;
 using cosserat::utils::nice_assert;
 
@@ -363,8 +396,16 @@ private: // Friends
     friend struct ::growing_cosserat::testing::GrowingRodAccess;
 
 private: // Members
-    /** @brief The rod, carrying both the rest and the actual configuration. */
-    CosseratRod m_current_rod;
+    /**
+     * @brief The body, carrying both the rest and the actual configuration.
+     *
+     * Held as a @c BodyVariantPtr rather than a @c CosseratRod so that the same
+     * body can be handed to the relaxation simulation, which owns its bodies
+     * through that handle. Growth only ever engages the @c CosseratRod
+     * alternative, so every access goes through @ref current_rod and no
+     * visitation is needed.
+     */
+    BodyVariantPtr m_body;
 
     // Mandator managers
     /** @brief Locates the growth zone within the current rest lengths. */
@@ -394,7 +435,10 @@ public: // Methods
      * initial intrinsic curvature or twist profile should already be baked
      * into it.
      *
-     * @param initial_rod The starting configuration.
+     * @param initial_body The starting configuration. Must be non-null and
+     *        must hold a @c CosseratRod; the other alternatives do not grow.
+     *        Shared with the caller, so the same handle can be given to the
+     *        relaxation simulation and will see every growth step.
      * @param growth_zone_length Length of the growth zone
      *        [@f$ L_{gz} @f$]. Must be positive.
      * @param generator The growth rate law, see @c GrowthRateGenerator.
@@ -411,7 +455,7 @@ public: // Methods
      *        step, before relaxation; pass @c nullptr to disable.
      */
     GrowingRod(
-        CosseratRod initial_rod,
+        BodyVariantPtr initial_body,
         double growth_zone_length,
         GeneratorType generator,
         DeltaManager delta_manager,
@@ -419,7 +463,7 @@ public: // Methods
         IntrinsicTwistManager twist_manager,
         WriteCallback pre_growth_callback,
         WriteCallback post_growth_callback
-    ) : m_current_rod(std::move(initial_rod)),
+    ) : m_body(std::move(initial_body)),
         m_gz_manager(GrowthZoneManager(growth_zone_length)),
         m_rate_manager(std::move(generator)),
         m_delta_manager(std::move(delta_manager)),
@@ -428,15 +472,25 @@ public: // Methods
         m_pre_growth_callback(std::move(pre_growth_callback)),
         m_post_growth_callback(std::move(post_growth_callback))
     {
-        // Note: delta_manager has already been moved from, so check the member.
+        // Note: the parameters have already been moved from, so check members.
+        nice_assert(m_body != nullptr, "Body can't be null");
+        nice_assert(
+            std::holds_alternative<CosseratRod>(*m_body),
+            "Body must hold a CosseratRod; no other body type grows"
+        );
         nice_assert(m_delta_manager != nullptr, "Delta manager can't be null");
     }
 
-    /** @brief The underlying rod, for inspection. */
-    [[nodiscard]] const CosseratRod& rod() const {return m_current_rod;}
-
-    /** @brief The underlying rod, for the solver, force rules and constraints. */
-    [[nodiscard]] CosseratRod& mutable_rod() {return m_current_rod;}
+    /**
+     * @brief The underlying rod, for inspection.
+     *
+     * Read only, deliberately. Anything wanting to modify the rod, the
+     * relaxation simulation above all, works through the body handle it already
+     * owns; see the note on ownership in the file documentation. Handing out a
+     * mutable rod from here as well would give the same object two routes in
+     * and make it impossible to reason about what may change it and when.
+     */
+    [[nodiscard]] const CosseratRod& rod() const {return current_rod();}
 
     /**
      * @brief Splits every element whose rest length exceeds a threshold.
@@ -497,7 +551,7 @@ public: // Methods
         );
 
         const Eigen::Index num_splits =
-            (m_current_rod.rest_lengths().array() > max_rest_length).count();
+            (current_rod().rest_lengths().array() > max_rest_length).count();
         if (num_splits == 0) return 0;
 
         apply_splits(max_rest_length, num_splits);
@@ -514,7 +568,7 @@ public: // Methods
      */
     void run_pre_growth_callback()
     {
-        if (m_pre_growth_callback != nullptr) m_pre_growth_callback(m_current_rod);
+        if (m_pre_growth_callback != nullptr) m_pre_growth_callback(current_rod());
     }
 
     /**
@@ -573,7 +627,7 @@ public: // Methods
         const Eigen::VectorXd rest_length_diffs =
             update_rest_length_diffs(nz_growth_rates, dt);
 
-        const auto num_voronoi = m_current_rod.num_voronoi();
+        const auto num_voronoi = current_rod().num_voronoi();
         const auto num_updates = num_voronoi >= num_gz_elements ?
             num_gz_elements : num_gz_elements - 1;
         nice_assert(num_updates > 0, "Must have at least one voronoi region to update");
@@ -587,7 +641,7 @@ public: // Methods
 
         update_rest_lengths_in_place(rest_length_diffs);
         update_radii_in_place(rest_length_diffs);
-        nice_assert((m_current_rod.radii().array() > 0.0).all(), "Rod radii must be positive");
+        nice_assert((current_rod().radii().array() > 0.0).all(), "Rod radii must be positive");
 
         // The twist profile is a snapshot rather than a rate, so it is applied
         // after the extension so that the stored rest twist is exactly Eq. 20
@@ -599,14 +653,33 @@ public: // Methods
     }
 
 private: // Methods
+    /**
+     * @brief The rod held by the body variant.
+     *
+     * The constructor establishes that the @c CosseratRod alternative is
+     * engaged, and nothing here ever changes which alternative that is, so this
+     * is the one place the variant is unwrapped and no visitor is required.
+     */
+    [[nodiscard]] CosseratRod& current_rod() {return std::get<CosseratRod>(*m_body);}
+
+    /** @brief The rod held by the body variant. */
+    [[nodiscard]] const CosseratRod& current_rod() const
+    {
+        return std::get<CosseratRod>(*m_body);
+    }
+
     /** @brief Runs the post-growth callback, if one was supplied. */
     void run_post_growth_callback()
     {
-        if (m_post_growth_callback != nullptr) m_post_growth_callback(m_current_rod);
+        if (m_post_growth_callback != nullptr) m_post_growth_callback(current_rod());
     }
 
     /**
      * @brief Rebuilds the rod around the current arrays, preserving motion.
+     *
+     * The rebuilt rod is assigned into the body variant rather than replacing
+     * the handle, so anything else holding the @c BodyVariantPtr, the
+     * simulation above all, keeps pointing at the live rod.
      *
      * The rod derives its stiffnesses, inertia and voronoi rest lengths from
      * the rest state at construction, so a rebuild is how any change to the
@@ -622,11 +695,11 @@ private: // Methods
     void update_rod_in_place(T&&... args)
     {
         // Shouldn't be needed, but preserve velocities just in case
-        Vector3DStack velocities = std::move(m_current_rod.mutable_velocities());
-        Vector3DStack angular_velocities = std::move(m_current_rod.mutable_angular_velocities());
-        m_current_rod = remake_rod(std::forward<T>(args)...);
-        Vector3DStack& current_velocities = m_current_rod.mutable_velocities();
-        Vector3DStack& current_angular_velocities = m_current_rod.mutable_angular_velocities();
+        Vector3DStack velocities = std::move(current_rod().mutable_velocities());
+        Vector3DStack angular_velocities = std::move(current_rod().mutable_angular_velocities());
+        current_rod() = remake_rod(std::forward<T>(args)...);
+        Vector3DStack& current_velocities = current_rod().mutable_velocities();
+        Vector3DStack& current_angular_velocities = current_rod().mutable_angular_velocities();
         current_velocities = std::move(velocities);
         current_angular_velocities = std::move(angular_velocities);
     }
@@ -643,15 +716,15 @@ private: // Methods
     CosseratRod remake_rod(Matrix3DStack bending_matrices)
     {
         return CosseratRod(
-            std::move(m_current_rod.mutable_positions()),
-            std::move(m_current_rod.mutable_frames()),
+            std::move(current_rod().mutable_positions()),
+            std::move(current_rod().mutable_frames()),
             std::move(bending_matrices),
-            std::move(m_current_rod.mutable_shearing_matrices()),
-            std::move(m_current_rod.mutable_rest_sigmas()),
-            std::move(m_current_rod.mutable_densities()),
-            std::move(m_current_rod.mutable_radii()),
-            std::move(m_current_rod.mutable_rest_lengths()),
-            std::move(m_current_rod.mutable_rest_kappas()),
+            std::move(current_rod().mutable_shearing_matrices()),
+            std::move(current_rod().mutable_rest_sigmas()),
+            std::move(current_rod().mutable_densities()),
+            std::move(current_rod().mutable_radii()),
+            std::move(current_rod().mutable_rest_lengths()),
+            std::move(current_rod().mutable_rest_kappas()),
             true /* respect radii */
         );
     }
@@ -669,13 +742,13 @@ private: // Methods
     CosseratRod remake_rod(double youngs_modulus, double shear_modulus)
     {
         return CosseratRod(
-            std::move(m_current_rod.mutable_positions()),
-            std::move(m_current_rod.mutable_frames()),
-            std::move(m_current_rod.mutable_rest_sigmas()),
-            std::move(m_current_rod.mutable_densities()),
-            std::move(m_current_rod.mutable_radii()),
-            std::move(m_current_rod.mutable_rest_lengths()),
-            std::move(m_current_rod.mutable_rest_kappas()),
+            std::move(current_rod().mutable_positions()),
+            std::move(current_rod().mutable_frames()),
+            std::move(current_rod().mutable_rest_sigmas()),
+            std::move(current_rod().mutable_densities()),
+            std::move(current_rod().mutable_radii()),
+            std::move(current_rod().mutable_rest_lengths()),
+            std::move(current_rod().mutable_rest_kappas()),
             true, /* respect radii */
             youngs_modulus,
             shear_modulus
@@ -693,13 +766,13 @@ private: // Methods
     CosseratRod remake_rod(double youngs_modulus)
     {
         return CosseratRod(
-            std::move(m_current_rod.mutable_positions()),
-            std::move(m_current_rod.mutable_frames()),
-            std::move(m_current_rod.mutable_rest_sigmas()),
-            std::move(m_current_rod.mutable_densities()),
-            std::move(m_current_rod.mutable_radii()),
-            std::move(m_current_rod.mutable_rest_lengths()),
-            std::move(m_current_rod.mutable_rest_kappas()),
+            std::move(current_rod().mutable_positions()),
+            std::move(current_rod().mutable_frames()),
+            std::move(current_rod().mutable_rest_sigmas()),
+            std::move(current_rod().mutable_densities()),
+            std::move(current_rod().mutable_radii()),
+            std::move(current_rod().mutable_rest_lengths()),
+            std::move(current_rod().mutable_rest_kappas()),
             true, /* respect radii */
             youngs_modulus
         );
@@ -720,7 +793,7 @@ private: // Methods
      */
     Eigen::Vector3d split_kappa(Eigen::Index element_idx) const
     {
-        const Vector3DStack& rest_kappas = m_current_rod.rest_kappas();
+        const Vector3DStack& rest_kappas = current_rod().rest_kappas();
         const Eigen::Index num_voronoi = rest_kappas.rows();
         if (num_voronoi == 0) return Eigen::Vector3d::Zero();
 
@@ -749,15 +822,15 @@ private: // Methods
      */
     void apply_splits(double max_rest_length, Eigen::Index num_splits)
     {
-        const Vector3DStack& positions = m_current_rod.positions();
-        const Matrix3DStack& frames = m_current_rod.frames();
-        const Vector3DStack& rest_sigmas = m_current_rod.rest_sigmas();
-        const Eigen::VectorXd& densities = m_current_rod.densities();
-        const Eigen::VectorXd& radii = m_current_rod.radii();
-        const Eigen::VectorXd& rest_lengths = m_current_rod.rest_lengths();
-        const Vector3DStack& rest_kappas = m_current_rod.rest_kappas();
-        const Vector3DStack& velocities = m_current_rod.velocities();
-        const Vector3DStack& angular_velocities = m_current_rod.angular_velocities();
+        const Vector3DStack& positions = current_rod().positions();
+        const Matrix3DStack& frames = current_rod().frames();
+        const Vector3DStack& rest_sigmas = current_rod().rest_sigmas();
+        const Eigen::VectorXd& densities = current_rod().densities();
+        const Eigen::VectorXd& radii = current_rod().radii();
+        const Eigen::VectorXd& rest_lengths = current_rod().rest_lengths();
+        const Vector3DStack& rest_kappas = current_rod().rest_kappas();
+        const Vector3DStack& velocities = current_rod().velocities();
+        const Vector3DStack& angular_velocities = current_rod().angular_velocities();
 
         const Eigen::Index num_elements = rest_lengths.size();
         const Eigen::Index new_num_elements = num_elements + num_splits;
@@ -820,15 +893,15 @@ private: // Methods
             out += num_children;
         }
 
-        m_current_rod.mutable_positions() = std::move(new_positions);
-        m_current_rod.mutable_frames() = std::move(new_frames);
-        m_current_rod.mutable_rest_sigmas() = std::move(new_rest_sigmas);
-        m_current_rod.mutable_densities() = std::move(new_densities);
-        m_current_rod.mutable_radii() = std::move(new_radii);
-        m_current_rod.mutable_rest_lengths() = std::move(new_rest_lengths);
-        m_current_rod.mutable_rest_kappas() = std::move(new_rest_kappas);
-        m_current_rod.mutable_velocities() = std::move(new_velocities);
-        m_current_rod.mutable_angular_velocities() = std::move(new_angular_velocities);
+        current_rod().mutable_positions() = std::move(new_positions);
+        current_rod().mutable_frames() = std::move(new_frames);
+        current_rod().mutable_rest_sigmas() = std::move(new_rest_sigmas);
+        current_rod().mutable_densities() = std::move(new_densities);
+        current_rod().mutable_radii() = std::move(new_radii);
+        current_rod().mutable_rest_lengths() = std::move(new_rest_lengths);
+        current_rod().mutable_rest_kappas() = std::move(new_rest_kappas);
+        current_rod().mutable_velocities() = std::move(new_velocities);
+        current_rod().mutable_angular_velocities() = std::move(new_angular_velocities);
     }
 
     /**
@@ -836,7 +909,7 @@ private: // Methods
      *
      * @return The number of tip-most elements inside the growth zone.
      */
-    Eigen::Index update_growth_zone() const {return m_gz_manager(m_current_rod.rest_lengths());}
+    Eigen::Index update_growth_zone() const {return m_gz_manager(current_rod().rest_lengths());}
 
     /**
      * Rest arc-length from the tip to each voronoi vertex. Voronoi region i
@@ -847,7 +920,7 @@ private: // Methods
      */
     Eigen::VectorXd voronoi_tip_distances() const
     {
-        const Eigen::VectorXd& rest_lengths = m_current_rod.rest_lengths();
+        const Eigen::VectorXd& rest_lengths = current_rod().rest_lengths();
         const Eigen::Index num_elements = rest_lengths.size();
         Eigen::VectorXd distances(num_elements - 1);
         double beyond = 0.0;
@@ -869,7 +942,7 @@ private: // Methods
     Eigen::VectorXd update_growth_rates(double time, Eigen::Index num_gz_elements)
     {
         return m_rate_manager(
-            time, m_current_rod.rest_lengths(), num_gz_elements, m_gz_manager.growth_zone
+            time, current_rod().rest_lengths(), num_gz_elements, m_gz_manager.growth_zone
         );
     }
 
@@ -887,7 +960,7 @@ private: // Methods
     Eigen::VectorXd update_rest_length_diffs(const Eigen::VectorXd& nz_growth_rates, double dt) const
     {
         const auto num_gz_elements = nz_growth_rates.size();
-        const auto& rest_lengths = m_current_rod.rest_lengths().tail(num_gz_elements);
+        const auto& rest_lengths = current_rod().rest_lengths().tail(num_gz_elements);
         return dt * rest_lengths.cwiseProduct(nz_growth_rates);
     }
 
@@ -900,7 +973,7 @@ private: // Methods
     void update_radii_in_place(const Eigen::VectorXd& rest_length_diffs)
     {
         if (m_radii_manager == nullptr) return;
-        Eigen::VectorXd& radii = m_current_rod.mutable_radii();
+        Eigen::VectorXd& radii = current_rod().mutable_radii();
         // The returned vector is authoritative; a manager that edits in place
         // and returns its argument is also fine, since the call completes
         // before the assignment.
@@ -916,7 +989,7 @@ private: // Methods
     void update_rest_lengths_in_place(const Eigen::VectorXd& rest_length_diffs)
     {
         const auto num_gz_elements = rest_length_diffs.size();
-        m_current_rod.mutable_rest_lengths().tail(num_gz_elements) += rest_length_diffs;
+        current_rod().mutable_rest_lengths().tail(num_gz_elements) += rest_length_diffs;
     }
 
     /**
@@ -942,13 +1015,13 @@ private: // Methods
         Eigen::Index num_updates
     )
     {
-        const auto num_voronoi = m_current_rod.num_voronoi();
-        const Vector3DStack Delta = m_delta_manager(m_current_rod, num_updates, time);
+        const auto num_voronoi = current_rod().num_voronoi();
+        const Vector3DStack Delta = m_delta_manager(current_rod(), num_updates, time);
         nice_assert(Delta.rows() == num_updates, "Expected Delta to correspond to updates");
-        const Eigen::VectorXd& rest_lengths = m_current_rod.rest_lengths();
-        const Eigen::VectorXd& radii = m_current_rod.radii();
-        const Matrix3DStack& frames = m_current_rod.frames();
-        Vector3DStack& rest_kappas = m_current_rod.mutable_rest_kappas();
+        const Eigen::VectorXd& rest_lengths = current_rod().rest_lengths();
+        const Eigen::VectorXd& radii = current_rod().radii();
+        const Matrix3DStack& frames = current_rod().frames();
+        Vector3DStack& rest_kappas = current_rod().mutable_rest_kappas();
 
         for (Eigen::Index idx = 0; idx < num_updates; ++idx)
         {
@@ -1013,9 +1086,9 @@ private: // Methods
     {
         if (m_twist_manager == nullptr) return;
         const double twist_density = m_twist_manager(time);
-        const auto num_voronoi = m_current_rod.num_voronoi();
+        const auto num_voronoi = current_rod().num_voronoi();
         const Eigen::VectorXd tip_distances = voronoi_tip_distances();
-        Vector3DStack& rest_kappas = m_current_rod.mutable_rest_kappas();
+        Vector3DStack& rest_kappas = current_rod().mutable_rest_kappas();
 
         for (Eigen::Index idx = 0; idx < num_updates; ++idx)
         {

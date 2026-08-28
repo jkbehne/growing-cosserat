@@ -305,6 +305,61 @@ if(BUILD_TESTING)
     endforeach()
 endif()
 
+option(BUILD_EXAMPLES "Build examples" ON)
+if(BUILD_EXAMPLES)
+    # -----------------------------------------------------------------------
+    # Example executables, found rather than listed.
+    #
+    # Every example links the whole stack, since an example exists to show the
+    # library being used and there is nothing to be gained from working out
+    # which parts of it a given one happens to touch.
+    #
+    # An example at examples/<group>/<name>.cpp becomes <group>_<name>, so two
+    # groups may both have a "basic" without colliding.
+    # -----------------------------------------------------------------------
+    file(GLOB_RECURSE EXAMPLE_SOURCES
+        CONFIGURE_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/examples/*.cpp"
+    )
+
+    foreach(EXAMPLE_SOURCE IN LISTS EXAMPLE_SOURCES)
+        get_filename_component(EXAMPLE_STEM "${EXAMPLE_SOURCE}" NAME_WE)
+        get_filename_component(EXAMPLE_DIRECTORY "${EXAMPLE_SOURCE}" DIRECTORY)
+        get_filename_component(EXAMPLE_GROUP "${EXAMPLE_DIRECTORY}" NAME)
+
+        # An example sitting directly in examples/ has no group to prefix with.
+        if(EXAMPLE_GROUP STREQUAL "examples")
+            set(EXAMPLE_TARGET "${EXAMPLE_STEM}")
+        else()
+            set(EXAMPLE_TARGET "${EXAMPLE_GROUP}_${EXAMPLE_STEM}")
+        endif()
+
+        add_executable(${EXAMPLE_TARGET} "${EXAMPLE_SOURCE}")
+        target_link_libraries(${EXAMPLE_TARGET}
+            PRIVATE
+                math_gr::math_gr
+                rods::rods
+                cosserat::utils
+                cosserat::math
+                cosserat::physics
+                cosserat::simulation
+        )
+        target_compile_options(${EXAMPLE_TARGET}
+            PRIVATE ${PROJECT_STRICT_WARNINGS}
+        )
+        if (ENABLE_OPTIMIZATION)
+            target_compile_options(${EXAMPLE_TARGET} PRIVATE ${PROJECT_OPTIMIZATION})
+        endif()
+        if (ENABLE_PROFILING)
+            target_compile_options(${EXAMPLE_TARGET} PRIVATE ${PROJECT_PROFILING})
+        endif()
+        list(APPEND COSSERAT_EXAMPLE_TARGETS ${EXAMPLE_TARGET})
+    endforeach()
+
+    list(LENGTH EXAMPLE_SOURCES EXAMPLE_COUNT)
+    message(STATUS "examples: ${EXAMPLE_COUNT} executable(s)")
+endif()
+
 # ---------------------------------------------------------------------------
 # Documentation.
 #

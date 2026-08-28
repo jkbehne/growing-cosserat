@@ -5,6 +5,9 @@
 
 #include <cmath>
 #include <functional>
+#include <memory>
+#include <type_traits>
+#include <variant>
 #include <limits>
 #include <numbers>
 #include <vector>
@@ -13,6 +16,7 @@
 
 #include <cosserat/math/linalg.hpp>
 #include <cosserat/math/types.hpp>
+#include <cosserat/physics/bodies.hpp>
 #include <cosserat/physics/rods.hpp>
 
 // ---------------------------------------------------------------------------
@@ -70,6 +74,8 @@ namespace
 {
 
 using cosserat::Matrix3DStack;
+using cosserat::physics::BodyVariant;
+using cosserat::physics::BodyVariantPtr;
 using cosserat::Vector3DStack;
 using cosserat::physics::CosseratRod;
 using cosserat::physics::straight_cosserat_rod;
@@ -160,6 +166,28 @@ CosseratRod make_arc_rod(const double curvature)
     );
 }
 
+/**
+ * @brief Wraps a rod in the body variant GrowingRod now takes.
+ *
+ * The organ shares ownership with whatever else holds the handle, which in a
+ * real run is the relaxation simulation.
+ */
+BodyVariantPtr as_body(CosseratRod rod)
+{
+    return std::make_shared<BodyVariant>(std::move(rod));
+}
+
+/**
+ * @brief The rod inside a body handle.
+ *
+ * GrowingRod exposes the rod for reading only, so a test that needs to write to
+ * it does what the simulation does: reaches through the handle it owns.
+ */
+CosseratRod& rod_of(const BodyVariantPtr& body)
+{
+    return std::get<CosseratRod>(*body);
+}
+
 auto constant_rate() {return [](double) {return growth_rate;};}
 
 using Organ = GrowingRod<decltype(constant_rate())>;
@@ -213,6 +241,23 @@ DeltaManager zero_delta()
     };
 }
 
+/** @brief Builds an organ over a body the caller already holds. */
+Organ make_organ(
+    BodyVariantPtr body,
+    DeltaManager delta,
+    IntrinsicTwistManager twist = nullptr,
+    RadiiManager radii = nullptr,
+    WriteCallback pre = nullptr,
+    WriteCallback post = nullptr
+)
+{
+    return Organ(
+        std::move(body), growth_zone, constant_rate(), std::move(delta),
+        std::move(radii), std::move(twist), std::move(pre), std::move(post)
+    );
+}
+
+/** @brief Builds an organ over a body no test needs to reach into. */
 Organ make_organ(
     DeltaManager delta,
     IntrinsicTwistManager twist = nullptr,
@@ -223,7 +268,7 @@ Organ make_organ(
 )
 {
     return Organ(
-        std::move(rod), growth_zone, constant_rate(), std::move(delta),
+        as_body(std::move(rod)), growth_zone, constant_rate(), std::move(delta),
         std::move(radii), std::move(twist), std::move(pre), std::move(post)
     );
 }
@@ -405,11 +450,12 @@ TEST(GrowthRateManager, IntegrationResolutionIsConfigurable)
 
 TEST(GrowingRodInternals, GrowthZoneIsRelocatedFromCurrentRestLengths)
 {
-    Organ organ = make_organ(zero_delta());
+    const BodyVariantPtr body = as_body(make_rod());
+    Organ organ = make_organ(body, zero_delta());
     EXPECT_EQ(Access::growth_zone(organ), expected_gz_elements);
 
     // Extending the tip element pushes the boundary toward the tip.
-    organ.mutable_rod().mutable_rest_lengths()(num_elements - 1) = 0.9;
+    rod_of(body).mutable_rest_lengths()(num_elements - 1) = 0.9;
     EXPECT_LT(Access::growth_zone(organ), expected_gz_elements);
 }
 
@@ -445,8 +491,9 @@ TEST(GrowingRodInternals, TipDistancesAccumulateFromTheApex)
 
 TEST(GrowingRodInternals, SplitKappaInterpolatesInsideAndClampsAtTheEnds)
 {
-    Organ organ = make_organ(zero_delta());
-    Vector3DStack& rest_kappas = organ.mutable_rod().mutable_rest_kappas();
+    const BodyVariantPtr body = as_body(make_rod());
+    Organ organ = make_organ(body, zero_delta());
+    Vector3DStack& rest_kappas = rod_of(body).mutable_rest_kappas();
     for (Eigen::Index idx = 0; idx < rest_kappas.rows(); ++idx)
     {
         rest_kappas.row(idx) = Eigen::RowVector3d{static_cast<double>(idx), 0.0, 0.0};
@@ -495,13 +542,62 @@ TEST(GrowingRodConstruction, AcceptsNullOptionalManagers)
     EXPECT_TRUE(organ.rod().rest_kappas().col(2).isZero(0.0));
 }
 
-TEST(GrowingRodConstruction, ExposesTheRodForInspectionAndForTheSolver)
+TEST(GrowingRodConstruction, GrowsTheBodyItsCallerOwns)
 {
-    Organ organ = make_organ(zero_delta());
+    const BodyVariantPtr body = as_body(make_rod());
+    Organ organ = make_organ(body, zero_delta());
+
+    // The simulation is given this handle at setup, so the organ has to be
+    // growing that very object rather than a copy of it.
+    EXPECT_EQ(&organ.rod(), &rod_of(body));
+}
+
+TEST(GrowingRodConstruction, GrowthIsVisibleThroughTheCallersHandle)
+{
+    const BodyVariantPtr body = as_body(make_rod());
+    Organ organ = make_organ(body, gravitropic(0.5));
+    const double before = rod_of(body).rest_lengths().sum();
+
+    organ.update(0.0, growth_step, youngs_modulus);
+
+    // update rebuilds the rod into the variant rather than swapping the handle,
+    // so a holder of the pointer sees the new rest state without being told
+    // anything. This is what lets the relaxation simulation be set up once.
+    EXPECT_GT(rod_of(body).rest_lengths().sum(), before);
+    EXPECT_FALSE(rod_of(body).rest_kappas().isZero(0.0));
+    EXPECT_EQ(&organ.rod(), &rod_of(body));
+}
+
+TEST(GrowingRodConstruction, RemeshIsVisibleThroughTheCallersHandle)
+{
+    const BodyVariantPtr body = as_body(make_rod());
+    Organ organ = make_organ(body, zero_delta());
+
+    // Remeshing changes the element count, so it is the harshest test of the
+    // handle surviving a rebuild.
+    ASSERT_GT(organ.remesh(0.5 * element_length, youngs_modulus), 0);
+    EXPECT_EQ(rod_of(body).num_elements(), 2 * num_elements);
+    EXPECT_TRUE(std::holds_alternative<CosseratRod>(*body))
+        << "the engaged alternative must never change";
+    EXPECT_EQ(&organ.rod(), &rod_of(body));
+}
+
+TEST(GrowingRodConstruction, ExposesTheRodForReadingOnly)
+{
+    const BodyVariantPtr body = as_body(make_rod());
+    Organ organ = make_organ(body, zero_delta());
 
     EXPECT_EQ(organ.rod().num_elements(), num_elements);
-    organ.mutable_rod().mutable_velocities().setConstant(1.0);
+
+    // Writing goes through the caller's handle, the same route the simulation
+    // uses, and the organ sees it immediately because there is only one rod.
+    rod_of(body).mutable_velocities().setConstant(1.0);
     EXPECT_TRUE(organ.rod().velocities().isApproxToConstant(1.0, 0.0));
+
+    static_assert(
+        std::is_same_v<decltype(organ.rod()), const CosseratRod&>,
+        "GrowingRod must not hand out a mutable rod"
+    );
 }
 
 // ===========================================================================
@@ -564,7 +660,7 @@ TEST(GrowingRodGrowth, ZeroGrowthRateLeavesTheRestStateAlone)
 {
     auto no_growth = [](double) {return 0.0;};
     GrowingRod<decltype(no_growth)> organ(
-        make_rod(), growth_zone, no_growth, gravitropic(1.0),
+        as_body(make_rod()), growth_zone, no_growth, gravitropic(1.0),
         nullptr, nullptr, nullptr, nullptr
     );
     const Eigen::VectorXd lengths = organ.rod().rest_lengths();
@@ -755,8 +851,9 @@ TEST(GrowingRodDifferentialGrowth, DeltaManagerSeesTheStateBeforeExtension)
 
 TEST(GrowingRodTwist, NullManagerLeavesTheTwistComponentUntouched)
 {
-    Organ organ = make_organ(gravitropic(0.5));
-    organ.mutable_rod().mutable_rest_kappas().col(2).setConstant(0.125);
+    const BodyVariantPtr body = as_body(make_rod());
+    Organ organ = make_organ(body, gravitropic(0.5));
+    rod_of(body).mutable_rest_kappas().col(2).setConstant(0.125);
 
     organ.update(0.0, growth_step, youngs_modulus);
 
@@ -918,8 +1015,9 @@ TEST(GrowingRodRadii, ChangedRadiusFeedsIntoTheCurvatureUpdate)
 {
     // Eq. 17 carries a 1/R, so doubling the radius halves the response.
     Organ thin = make_organ(gravitropic(0.5));
-    Organ thick = make_organ(gravitropic(0.5));
-    thick.mutable_rod().mutable_radii().setConstant(2.0 * radius);
+    const BodyVariantPtr thick_body = as_body(make_rod());
+    Organ thick = make_organ(thick_body, gravitropic(0.5));
+    rod_of(thick_body).mutable_radii().setConstant(2.0 * radius);
 
     thin.update(0.0, growth_step, youngs_modulus);
     thick.update(0.0, growth_step, youngs_modulus);
@@ -983,9 +1081,10 @@ TEST(GrowingRodCallbacks, PreGrowthCallbackCanBeRunManuallyForAFinalObservation)
 
 TEST(GrowingRodPreservation, ShapeAndMotionSurviveTheRebuild)
 {
-    Organ organ = make_organ(gravitropic(0.5), [](double) {return 0.5;});
-    organ.mutable_rod().mutable_velocities().setConstant(1.0e-6);
-    organ.mutable_rod().mutable_angular_velocities().setConstant(2.0e-6);
+    const BodyVariantPtr body = as_body(make_rod());
+    Organ organ = make_organ(body, gravitropic(0.5), [](double) {return 0.5;});
+    rod_of(body).mutable_velocities().setConstant(1.0e-6);
+    rod_of(body).mutable_angular_velocities().setConstant(2.0e-6);
 
     const Vector3DStack positions = organ.rod().positions();
     const Matrix3DStack frames = organ.rod().frames();
@@ -1023,11 +1122,14 @@ TEST(GrowingRodPreservation, StiffnessesFollowTheNewRestState)
 
 TEST(GrowingRodPreservation, RemainsIntegrableAfterManyGrowthSteps)
 {
-    Organ organ = make_organ(gravitropic(0.5), [](double) {return 0.5;});
+    const BodyVariantPtr body = as_body(make_rod());
+    Organ organ = make_organ(body, gravitropic(0.5), [](double) {return 0.5;});
     for (int step = 0; step < 100; ++step)
     {
         organ.update(step * growth_step, growth_step, youngs_modulus);
-        organ.mutable_rod().compute_internal_forces_and_torques(step * growth_step);
+        // Stepping the dynamics is the simulation's job, so it goes through the
+        // handle rather than through the organ.
+        rod_of(body).compute_internal_forces_and_torques(step * growth_step);
     }
 
     EXPECT_TRUE(organ.rod().internal_forces().array().isFinite().all());
@@ -1115,9 +1217,10 @@ TEST(GrowingRodRemesh, SplitsEveryElementWhenAllExceedTheThreshold)
 
 TEST(GrowingRodRemesh, SplitsOnlyTheElementsThatQualify)
 {
-    Organ organ = make_organ(zero_delta());
+    const BodyVariantPtr body = as_body(make_rod());
+    Organ organ = make_organ(body, zero_delta());
     // Stretch the two tip-most elements past the threshold by hand.
-    organ.mutable_rod().mutable_rest_lengths().tail(2) *= 3.0;
+    rod_of(body).mutable_rest_lengths().tail(2) *= 3.0;
 
     const Eigen::Index splits = organ.remesh(2.0 * element_length, youngs_modulus);
 
@@ -1127,8 +1230,9 @@ TEST(GrowingRodRemesh, SplitsOnlyTheElementsThatQualify)
 
 TEST(GrowingRodRemesh, SplitsAtMostOncePerCall)
 {
-    Organ organ = make_organ(zero_delta());
-    organ.mutable_rod().mutable_rest_lengths()(num_elements - 1) *= 5.0;
+    const BodyVariantPtr body = as_body(make_rod());
+    Organ organ = make_organ(body, zero_delta());
+    rod_of(body).mutable_rest_lengths()(num_elements - 1) *= 5.0;
 
     const double threshold = 2.0 * element_length;
     EXPECT_EQ(organ.remesh(threshold, youngs_modulus), 1);
@@ -1319,13 +1423,14 @@ TEST(GrowingRodRemesh, NextGrowthStepRestoresTheTwistProfileExactly)
 
 TEST(GrowingRodRemesh, VelocitiesAreCarriedAcrossAndInterpolated)
 {
-    Organ organ = make_organ(zero_delta());
-    Vector3DStack& velocities = organ.mutable_rod().mutable_velocities();
+    const BodyVariantPtr body = as_body(make_rod());
+    Organ organ = make_organ(body, zero_delta());
+    Vector3DStack& velocities = rod_of(body).mutable_velocities();
     for (Eigen::Index idx = 0; idx < velocities.rows(); ++idx)
     {
         velocities.row(idx) = Eigen::RowVector3d{static_cast<double>(idx), 0.0, 0.0};
     }
-    organ.mutable_rod().mutable_angular_velocities().setConstant(2.0e-6);
+    rod_of(body).mutable_angular_velocities().setConstant(2.0e-6);
 
     ASSERT_GT(organ.remesh(0.5 * element_length, youngs_modulus), 0);
 
@@ -1369,13 +1474,14 @@ TEST(GrowingRodRemesh, KeepsTheGrowthZoneResolvedOverALongRun)
 
 TEST(GrowingRodRemesh, RemeshedRodStillComputesItsOwnDynamics)
 {
-    Organ organ = make_organ(gravitropic(0.5));
+    const BodyVariantPtr body = as_body(make_rod());
+    Organ organ = make_organ(body, gravitropic(0.5));
     for (int step = 0; step < 40; ++step)
     {
         organ.update(step * growth_step, growth_step, youngs_modulus);
         organ.remesh(2.0 * element_length, youngs_modulus);
     }
-    organ.mutable_rod().compute_internal_forces_and_torques(0.0);
+    rod_of(body).compute_internal_forces_and_torques(0.0);
 
     EXPECT_TRUE(organ.rod().internal_forces().array().isFinite().all());
     EXPECT_TRUE(organ.rod().internal_torques().array().isFinite().all());
@@ -1433,12 +1539,37 @@ TEST(GrowthRateManagerDeathTest, RejectsAnEmptyGrowthZone)
     );
 }
 
+TEST(GrowingRodDeathTest, RejectsANullBody)
+{
+    EXPECT_DEATH(
+        Organ(nullptr, growth_zone, constant_rate(), zero_delta(),
+              nullptr, nullptr, nullptr, nullptr),
+        "Body can't be null"
+    );
+}
+
+TEST(GrowingRodDeathTest, RejectsABodyThatIsNotARod)
+{
+    // Only the CosseratRod alternative grows, and everything downstream reaches
+    // for it with a plain std::get, so the wrong alternative has to be caught
+    // at construction rather than at the first access.
+    const BodyVariantPtr sphere = std::make_shared<BodyVariant>(
+        cosserat::physics::Sphere(Eigen::Vector3d::Zero(), radius, density)
+    );
+
+    EXPECT_DEATH(
+        Organ(sphere, growth_zone, constant_rate(), zero_delta(),
+              nullptr, nullptr, nullptr, nullptr),
+        "must hold a CosseratRod"
+    );
+}
+
 TEST(GrowingRodDeathTest, RejectsANullDeltaManager)
 {
     // The check has to look at the member, since the parameter has already been
     // moved from by the time the constructor body runs.
     EXPECT_DEATH(
-        Organ(make_rod(), growth_zone, constant_rate(), nullptr,
+        Organ(as_body(make_rod()), growth_zone, constant_rate(), nullptr,
               nullptr, nullptr, nullptr, nullptr),
         "Delta manager can't be null"
     );
@@ -1447,7 +1578,7 @@ TEST(GrowingRodDeathTest, RejectsANullDeltaManager)
 TEST(GrowingRodDeathTest, RejectsANonPositiveGrowthZoneLength)
 {
     EXPECT_DEATH(
-        Organ(make_rod(), 0.0, constant_rate(), zero_delta(),
+        Organ(as_body(make_rod()), 0.0, constant_rate(), zero_delta(),
               nullptr, nullptr, nullptr, nullptr),
         "Growth zone must be greater than zero"
     );
@@ -1480,7 +1611,7 @@ TEST(GrowingRodDeathTest, RejectsANegativeGrowthRate)
 {
     auto shrinking = [](double) {return -1.0e-4;};
     GrowingRod<decltype(shrinking)> organ(
-        make_rod(), growth_zone, shrinking, zero_delta(),
+        as_body(make_rod()), growth_zone, shrinking, zero_delta(),
         nullptr, nullptr, nullptr, nullptr
     );
 

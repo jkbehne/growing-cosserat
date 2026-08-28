@@ -4,6 +4,8 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <memory>
+#include <variant>
 #include <limits>
 #include <numbers>
 #include <utility>
@@ -11,6 +13,7 @@
 #include <Eigen/Core>
 
 #include <cosserat/math/types.hpp>
+#include <cosserat/physics/bodies.hpp>
 #include <cosserat/physics/rods.hpp>
 
 namespace
@@ -18,6 +21,8 @@ namespace
 
 using cosserat::Matrix3DStack;
 using cosserat::Vector3DStack;
+using cosserat::physics::BodyVariant;
+using cosserat::physics::BodyVariantPtr;
 using cosserat::physics::CosseratRod;
 using cosserat::physics::straight_cosserat_rod;
 using growing_cosserat::rods::bishop_frame;
@@ -106,15 +111,37 @@ CosseratRod make_arc_rod(const double curvature)
     );
 }
 
+/** @brief Wraps a rod in the body variant GrowingRod now takes. */
+BodyVariantPtr as_body(CosseratRod rod)
+{
+    return std::make_shared<BodyVariant>(std::move(rod));
+}
+
+/**
+ * @brief The rod inside a body handle.
+ *
+ * GrowingRod exposes the rod for reading only, so a test that needs to write to
+ * it does what the simulation does: reaches through the handle it owns.
+ */
+CosseratRod& rod_of(const BodyVariantPtr& body)
+{
+    return std::get<CosseratRod>(*body);
+}
+
 auto constant_rate() {return [](double) {return growth_rate;};}
 using Organ = GrowingRod<decltype(constant_rate())>;
 
-Organ make_organ(DeltaManager delta, CosseratRod rod = make_rod())
+Organ make_organ(BodyVariantPtr body, DeltaManager delta)
 {
     return Organ(
-        std::move(rod), growth_zone, constant_rate(), std::move(delta),
+        std::move(body), growth_zone, constant_rate(), std::move(delta),
         nullptr, nullptr, nullptr, nullptr
     );
+}
+
+Organ make_organ(DeltaManager delta, CosseratRod rod = make_rod())
+{
+    return make_organ(as_body(std::move(rod)), std::move(delta));
 }
 
 // ===========================================================================
@@ -557,12 +584,15 @@ TEST(GrowthToolsIntegration, SuperposedStimuliDriveTheRodWithoutBlowingUp)
         0.1, 0.0
     };
     mechanisms.proprioception = Proprioception{0.5};
-    Organ organ = make_organ(make_delta_manager(mechanisms));
+    const BodyVariantPtr body = as_body(make_rod());
+    Organ organ = make_organ(body, make_delta_manager(mechanisms));
 
     for (int step = 0; step < 60; ++step)
     {
         organ.update(step * growth_step, growth_step, youngs_modulus);
-        organ.mutable_rod().compute_internal_forces_and_torques(step * growth_step);
+        // Stepping the dynamics is the simulation's job, so it goes through the
+        // handle rather than through the organ.
+        rod_of(body).compute_internal_forces_and_torques(step * growth_step);
     }
 
     EXPECT_TRUE(organ.rod().rest_kappas().array().isFinite().all());
