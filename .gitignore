@@ -1,0 +1,15 @@
+# Ignore build directories
+build/
+
+# Ignore Python cache files
+__pycache__/
+
+# Ignore Python install files
+*.egg
+*.egg-info/
+
+# Ignore produced animation videos
+*.mp4
+
+# Ignore Mac OS files
+.DS_Store
