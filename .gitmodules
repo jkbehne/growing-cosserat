@@ -1,6 +1,3 @@
 [submodule "external/cosserat"]
 	path = external/cosserat
 	url = https://github.com/jkbehne/cosserat.git
-[submodule "external/eigen"]
-	path = external/eigen
-	url = https://gitlab.com/libeigen/eigen.git
